@@ -1,0 +1,11 @@
+fractalId 2
+normalEpsilon 0.0001
+maxIter 20
+power 8
+maxSightDistance 10.0
+hitSurfaceEpsilon 0.0001
+metallic 0.0
+roughness 1.0
+albedo.r 0.4
+albedo.g 0.6
+albedo.b 0.9

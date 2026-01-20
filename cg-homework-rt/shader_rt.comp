@@ -1,0 +1,316 @@
+#version 430 core
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(rgba32f, binding = 0) uniform image2D accumulationTexture;
+
+#define PI 3.14159265358979323846
+
+struct Material {
+    vec3 albedo;    // 漫反射颜色
+    float metallic; // 金属度
+    float roughness; // 粗糙度
+};
+
+uniform int frameIndex;
+uniform Material material;
+uniform mat4 view_inv;
+uniform int power;
+uniform int maxIter;
+uniform int fractalId;
+uniform float aspectRatio;
+uniform float normalEpsilon;
+uniform float maxSightDistance;
+uniform float hitSurfaceEpsilon;
+
+uint pcg_hash(uint v) {
+    const uint state = v * 747796405u + 2891336453u;
+    const uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float random(inout uint seed) {
+    seed = pcg_hash(seed);
+    return float(seed) / 4294967295.0;
+}
+
+float sdMandelbulb(vec3 p) {
+    vec3 z = vec3(0.0);
+    float dr = 1.0;
+    float r = 0.0;
+    for(int i = 0; i < maxIter; i++) {
+        r = length(z);
+        if(r > 2.0) break;
+        
+        // 转换到球坐标系
+        float theta = atan(sqrt(z.x*z.x + z.y*z.y), z.z);
+        float phi = atan(z.y, z.x);
+        
+        // 应用幂运算
+        float powerFactor = pow(r, power - 1.0);
+        theta = theta * power;
+        phi = phi * power;
+        
+        // 转换回笛卡尔坐标系
+        z = vec3(
+            powerFactor * sin(theta) * cos(phi),
+            powerFactor * sin(theta) * sin(phi),
+            powerFactor * cos(theta)
+        );
+        
+        // 添加常量
+        z += p;
+        
+        // 更新导数
+        dr = dr * pow(r, power - 1.0) * power + 1.0;
+    }
+    
+    return 0.5 * log(r) * r / dr;
+}
+
+// --- MANDELBOX ---
+
+void sphereFold(inout vec3 z, inout float dz) {
+	float r2 = dot(z,z);
+    const float minRadius2 = 0.25;
+    const float fixedRadius2 = 1.0;
+	if (r2<minRadius2) { 
+		// linear inner scaling
+		float temp = (fixedRadius2/minRadius2);
+		z *= temp;
+		dz*= temp;
+	} else if (r2<fixedRadius2) { 
+		// this is the actual sphere inversion
+		float temp =(fixedRadius2/r2);
+		z *= temp;
+		dz*= temp;
+	}
+}
+
+void boxFold(inout vec3 z, inout float dz) {
+    const float foldingLimit = 1.0;
+	z = clamp(z, -foldingLimit, foldingLimit) * 2.0 - z;
+}
+
+float sdMandelbox(vec3 z)
+{
+	vec3 offset = z;
+	float dr = 1.0;
+    const float Scale = -2.0;
+	for (int n = 0; n < maxIter; n++) {
+		boxFold(z,dr);       // Reflect
+		sphereFold(z,dr);    // Sphere Inversion
+ 		
+                z=Scale*z + offset;  // Scale & Translate
+                dr = dr*abs(Scale)+1.0;
+	}
+	float r = length(z);
+	return r/abs(dr);
+}
+
+// --- MANDELBOX END ---
+
+// --- MENGER SPONGE ---
+
+float sdBox(vec3 p) {
+    vec3 q = abs(p) - 1.5;
+    return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
+}
+
+float sdSponge(vec3 p){
+    float size = 1.0;
+    for (int iter = 0; iter < maxIter; iter++) {
+        p = abs(p);
+        if (p.y > p.x) p.xy = p.yx;
+	if (p.z > p.y) p.yz = p.zy;
+        if (p.z > 0.5)
+            p -= vec3(1.0, 1.0, 1.0);
+        else
+            p -= vec3(1.0, 1.0, 0.0);
+        p *= 3.0;
+        size /= 3.0;
+    }
+    return sdBox(p) * size;
+}
+
+// --- MENGER SPONGE END ---
+
+float sdf(vec3 p) {
+    switch (fractalId) {
+        case 0:  return sdMandelbulb(p);
+        case 1:  return sdMandelbox(p);
+        case 2:  return sdSponge(p);
+    }
+}
+
+// ray marching
+float march(const vec3 ro, const vec3 rd) {
+    float t = sdf(ro);  // 先走一步，防止自相交
+    for (;;) {
+        const vec3 p = ro + t * rd;
+        const float delta_t = sdf(p);
+        t += delta_t;
+        if (delta_t < hitSurfaceEpsilon || t > maxSightDistance) {
+            break;
+        }
+    }
+    return t;
+}
+
+vec3 getNormal(const vec3 p) {
+    const float eps = normalEpsilon;
+    
+    const vec3 n = vec3(
+        sdf(p + vec3(eps, 0.0, 0.0)) - 
+        sdf(p - vec3(eps, 0.0, 0.0)),
+        
+        sdf(p + vec3(0.0, eps, 0.0)) - 
+        sdf(p - vec3(0.0, eps, 0.0)),
+        
+        sdf(p + vec3(0.0, 0.0, eps)) - 
+        sdf(p - vec3(0.0, 0.0, eps))
+    );
+    
+    return normalize(n); // 单位化法向量
+}
+
+// 生成z>0单位半球上的均匀随机向量
+vec3 sampleHemisphereUniform(inout uint seed) {
+    float u1 = random(seed);
+    float u2 = random(seed);
+    
+    // 球面坐标采样（正确的均匀半球采样）
+    float phi = 2.0 * PI * u1;
+    float cosTheta = u2;  // 均匀分布
+    float sinTheta = sqrt(1.0 - cosTheta * cosTheta);
+    
+    // 转换为笛卡尔坐标（z>0）
+    return vec3(
+        sinTheta * cos(phi),
+        sinTheta * sin(phi),
+        cosTheta
+    );
+}
+
+// 将采样向量变换到以normal为轴的半球
+vec3 sampleHemisphereUniformNormal(inout uint seed, vec3 normal) {
+    vec3 s = sampleHemisphereUniform(seed);
+    
+    // 构建正交基（将z轴对齐到normal）
+    vec3 up = abs(normal.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    vec3 tangent = normalize(cross(up, normal));
+    vec3 bitangent = cross(normal, tangent);
+    
+    // 将采样向量变换到normal对应的半球
+    return normalize(
+        s.x * tangent +
+        s.y * bitangent + 
+        s.z * normal
+    );
+}
+
+// 简化Cook-Torrance BRDF
+vec3 pbrBRDF(vec3 wi, vec3 wo, vec3 normal,
+             vec3 albedo, float metallic, float roughness) {
+    float NdotL = max(dot(normal, wi), 0.0);
+    float NdotV = max(dot(normal, wo), 0.0);
+    
+    if (NdotL <= 0.0 || NdotV <= 0.0) return vec3(0.0);
+    
+    // 半程向量
+    vec3 h = normalize(wi + wo);
+    float NdotH = max(dot(normal, h), 0.0);
+    float VdotH = max(dot(wo, h), 0.0);
+    
+    // 法线分布函数 D
+    float alpha = roughness * roughness;
+    float alpha2 = alpha * alpha;
+    float denomD = NdotH * NdotH * (alpha2 - 1.0) + 1.0;
+    float D = alpha2 / (PI * denomD * denomD);
+    
+    // 几何函数 G
+    float k = roughness * roughness / 2.0;
+    float G1_NdotV = NdotV / (NdotV * (1.0 - k) + k);
+    float G1_NdotL = NdotL / (NdotL * (1.0 - k) + k);
+    float G = G1_NdotV * G1_NdotL;
+    
+    // 菲涅尔项 F
+    vec3 F0 = mix(vec3(0.04), albedo, metallic);
+    vec3 F = F0 + (1.0 - F0) * pow(1.0 - VdotH, 5.0);
+    
+    // Cook-Torrance镜面反射
+    vec3 specular = (D * G * F) / (4.0 * NdotV * NdotL + 0.001);
+    
+    // 漫反射
+    vec3 kD = (1.0 - F) * (1.0 - metallic);
+    vec3 diffuse = kD * albedo / PI;
+    
+    return diffuse + specular;
+}
+
+
+vec3 traceRay(vec3 ro, vec3 rd, inout uint rand_seed) {
+    vec3 sum = vec3(0.0), throughput = vec3(1.0);
+    
+    for (;;) {
+        const float t = march(ro, rd);
+        
+        if (t > maxSightDistance) {
+            // 环境光
+            sum += vec3(0.8) * throughput;
+            break;
+        }
+        
+        // 计算交点
+        ro = ro + t * rd;
+        const vec3 normal = getNormal(ro);
+        
+        vec3 wo = -rd;
+        
+        vec3 wi = sampleHemisphereUniformNormal(rand_seed, normal);
+        
+        // 计算BRDF贡献
+        vec3 brdf = pbrBRDF(wi, wo, normal, material.albedo, material.metallic, material.roughness);
+        float cosTheta = max(dot(normal, wi), 0.0);
+        
+        // 计算采样PDF（均匀半球采样）
+        float pdf = 1.0 / (2.0 * PI);
+        
+        throughput *= brdf * cosTheta / pdf;
+        
+        ro = ro + normal * 1.5 * hitSurfaceEpsilon;  // 避免自相交
+        rd = wi;  // 使用新的方向
+        
+        // 俄罗斯轮盘赌
+        float p = min(0.9, max(throughput.r, max(throughput.g, throughput.b)));
+        if (random(rand_seed) > p) break;
+        throughput /= p;
+    }
+    
+    return sum;
+    // return min(sum, vec3(1.0));
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(accumulationTexture);
+
+    uint rand_seed = uint(pixel.x + pixel.y * size.x) * uint(frameIndex + 1);
+
+    vec2 uv = (vec2(pixel) + 0.5 + vec2(random(rand_seed), random(rand_seed))) / vec2(size);
+    vec2 ndc = uv * 2.0 - 1.0;
+    ndc.x *= aspectRatio;
+    vec3 rd_camera = normalize(vec3(ndc, -1.0));
+    vec3 ro_world = vec3(view_inv[3]);
+    vec3 rd_world = normalize(mat3(view_inv) * rd_camera);
+
+    vec3 color = traceRay(ro_world, rd_world, rand_seed);
+    
+    if (frameIndex == 0) {
+        imageStore(accumulationTexture, pixel, vec4(color, 1.0));
+    } else {
+        vec4 oldColor = imageLoad(accumulationTexture, pixel);
+        vec3 newColor = oldColor.rgb + color;
+        imageStore(accumulationTexture, pixel, vec4(newColor, 1.0));
+    }
+}
